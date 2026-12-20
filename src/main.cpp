@@ -1,27 +1,30 @@
 /*
- * TTGO T-Audio - прошивка-заготовка (Этап 0).
+ * TTGO T-Audio - прошивка, Этап 1 (скелет устройства).
  *
  * Назначение:
- *   1. Проверить, что все библиотеки проекта компилируются и линкуются
- *      вместе без ошибок (все они подключены и объекты создаются).
- *   2. Отладка через Serial/printf (до поступления ESP-PROG).
- *   3. Процедура проверки ДВУХ шин I2C (сканер адресов 1..127) с выводом
- *      результата в окно отладки:
+ *   1. Ядро FreeRTOS: ядро уже запущено Arduino-обвязкой ESP32, поэтому
+ *      задачи создаются через xTaskCreate() прямо из setup().
+ *   2. Отладка через Serial/printf (до поступления ESP-PROG) - весь код
+ *      отладки обёрнут в #if DEBUG == 1 (макрос в config.h, переопределяется
+ *      из platformio.ini: -DDEBUG=0).
+ *   3. Проверка ДВУХ шин I2C (сканер адресов 1..127) с выводом результата
+ *      в окно отладки:
  *        - внутренняя шина платы (SDA=IO19, SCL=IO18): аудиокодек WM8978
  *          (0x1A) и IMU MPU-9250 (0x69);
  *        - шина разъёма JP2 (SDA=IO23, SCL=IO5): внешний дисплей SH1106
  *          (0x3C).
- *      Магнитометр AK8963 (0x0C) находится внутри MPU-9250 и на внешней
- *      шине не отвечает, пока не включён bypass.
- *
- * Инициализация аудио/кнопок/FastLED намеренно не выполняется - она
- * добавляется на следующих шагах. Дисплей выводится тестовой надписью
- * для подтверждения второй шины I2C.
+ *   4. Тестовая задача мигания светодиодом на IO22 (LED_PIN: одиночный
+ *      светодиод на плате подключён параллельно адресной ленте) - признак
+ *      нормальной работы FreeRTOS.
+ *   5. Подсистема дисплея (display.h/.cpp): Task_Display - единственный
+ *      владелец u8g2, обновление экрана через очередь заданий FreeRTOS.
+ *   6. Task_Buttons (buttons.h/.cpp): кнопки BTN1..BTN3 на EasyButton,
+ *      инверсия надписей BTN1..BTN3 в информационном окне дисплея.
  *
  * Библиотеки:
- *   - U8g2            -> дисплей SH1106 128x64 (I2C)
+ *   - U8g2            -> дисплей SH1106 128x64 (I2C)        (display.cpp)
  *   - WM8978          -> аудиокодек (I2C)
- *   - EasyButton      -> 3 кнопки корпуса (локальная lib/, пропатчен Filter.h)
+ *   - EasyButton      -> 3 кнопки корпуса (локальная lib/)  (buttons.cpp)
  *   - FastLED         -> адресная лента WS2812
  *   - ESP32-audioI2S  -> аудио-движок (WiFi/SD/BT плеер)
  *   - MPU9250         -> акселерометр/гироскоп/магнитометр (I2C)
@@ -29,26 +32,20 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 
-#include <U8g2lib.h>
 #include <WM8978.h>
-#include <EasyButton.h>
 #include <FastLED.h>
 #include <Audio.h>
 #include <MPU9250.h>
 
 #include "config.h"
-
-// --- Дисплей SH1106 (программный I2C на пинах разъёма JP2: SCL=IO5, SDA=IO23) ---
-U8G2_SH1106_128X64_NONAME_F_SW_I2C u8g2(U8G2_R0, /* clock=*/DISPLAY_I2C_SCL, /* data=*/DISPLAY_I2C_SDA, /* reset=*/U8X8_PIN_NONE);
+#include "display.h"
+#include "buttons.h"
 
 // --- Аудиокодек WM8978 (адрес по I2C: 0x1A) ---
 WM8978 dac;
-
-// --- Кнопки корпуса (активный низкий, внутренние pull-up) ---
-EasyButton btnLeft(BUTTON1);
-EasyButton btnRight(BUTTON2);
-EasyButton btnSelect(BUTTON3);
 
 // --- Адресная лента WS2812 (NUM_LEDS на LED_PIN) ---
 CRGB leds[NUM_LEDS];
@@ -61,8 +58,9 @@ MPU9250 imu;
 
 // ============================================================================
 // Отладка через Serial (до поступления ESP-PROG)
+// Весь отладочный код - под #if DEBUG == 1 (макрос DBG - в config.h).
 // ============================================================================
-#define DBG(...) Serial.printf(__VA_ARGS__)
+#if DEBUG == 1
 
 // Известные адреса устройств на шине I2C (см. README.md)
 struct I2cDevice {
@@ -114,8 +112,9 @@ static int i2cScan(TwoWire& bus, int sda, int scl, const char* label) {
 
 // ----------------------------------------------------------------------------
 // Проверка ожидаемых устройств по итогам сканирования.
+// Возвращает true, если дисплей SH1106 отозвался на шине разъёма JP2.
 // ----------------------------------------------------------------------------
-static void reportExpected() {
+static bool reportExpected() {
     // Внутренняя шина (SDA=19, SCL=18): WM8978 + MPU-9250
     Wire.beginTransmission(0x1A);
     bool codecOk = (Wire.endTransmission() == 0);
@@ -141,12 +140,40 @@ static void reportExpected() {
     DBG("[CHK] MPU-9250 (0x%02X) акселерометр+гироскоп [bus0 19/18]: %s\r\n", imuAddr, imuOk ? "RESPONDING" : "NO RESPONSE");
     DBG("[CHK] AK8963   (0x0C) магнитометр [bus0 19/18]: %s\r\n", magOk ? "RESPONDING" : "NO RESPONSE");
     DBG("[CHK] SH1106   (0x3C) дисплей [bus1 23/5]: %s\r\n", displayOk ? "RESPONDING" : "NO RESPONSE");
+
+    return displayOk;
+}
+
+#endif // DEBUG == 1
+
+// ============================================================================
+// Задачи FreeRTOS
+//
+// В Arduino-сборке ESP32 ядро FreeRTOS уже запущено (loop() - это обычная
+// задача). Поэтому дополнительные задачи создаются через xTaskCreate() в
+// setup() и не требуют собственного vTaskStartScheduler().
+// ============================================================================
+#define LED_TASK_STACK 2048
+#define LED_TASK_PERIOD_MS 500
+
+// Тестовая задача: мигание светодиодом на IO22 (LED_PIN, параллельно ленте).
+// Мигание подтверждает, что планировщик FreeRTOS работает.
+static void taskLedBlink(void* param) {
+    (void)param;
+    pinMode(STATUS_LED_PIN, OUTPUT);
+    bool state = false;
+    for (;;) {
+        state = !state;
+        digitalWrite(STATUS_LED_PIN, state ? HIGH : LOW);
+        vTaskDelay(pdMS_TO_TICKS(LED_TASK_PERIOD_MS));
+    }
 }
 
 void setup() {
+#if DEBUG == 1
     Serial.begin(115200);
     delay(300);
-    DBG("\r\n=== TTGO T-Audio: Stage 0 - dual I2C bus check ===\r\n");
+    DBG("\r\n=== TTGO T-Audio: Stage 1 - FreeRTOS + display + buttons ===\r\n");
     DBG("[SYS] Chip: %s, Rev: %d, Free heap: %lu bytes\r\n",
         ESP.getChipModel(), ESP.getChipRevision(), (unsigned long)ESP.getFreeHeap());
 
@@ -163,30 +190,71 @@ void setup() {
         i2cScan(Wire1, DISPLAY_I2C_SDA, DISPLAY_I2C_SCL, "bus1 display/JP2");
     }
 
-    reportExpected();
+    bool displayOk = reportExpected();
 
-    // Если дисплей отозвался на шине 1 - снимаем аппаратный Wire1 с пинов
-    // и выводим тестовую надпись через программный I2C (u8g2 SW I2C).
+    // Пины 23/5 освобождаем в любом случае: дисплей работает через
+    // программный I2C (u8g2 SW I2C) и не должен делить их с Wire1.
     if (displayBusOk) {
-        Wire1.beginTransmission(0x3C);
-        if (Wire1.endTransmission() == 0) {
-            Wire1.end(); // освобождаем пины 23/5 перед bit-banging
-            u8g2.begin();
-            u8g2.firstPage();
-            do {
-                u8g2.setFont(u8g2_font_6x10_tf);
-                u8g2.drawStr(0, 12, "TTGO T-Audio");
-                u8g2.drawStr(0, 28, "I2C bus1: SDA=23 SCL=5");
-                u8g2.drawStr(0, 44, "SH1106 128x64 OK");
-            } while (u8g2.nextPage());
-            DBG("[DISP] SH1106 test pattern drawn (SW I2C 23/5)\r\n");
-        }
+        Wire1.end();
+    }
+    if (!displayOk) {
+        DBG("[DISP] WARNING: SH1106 not detected on 0x3C\r\n");
+    }
+#endif // DEBUG == 1
+
+    // Подсистема дисплея: очередь заданий + Task_Display (SW I2C 23/5).
+    // Вся отрисовка - только через задания очереди, в том числе из setup().
+    if (!display::begin()) {
+        DBG("[DISP] ERROR: failed to start display subsystem\r\n");
+    }
+
+    // Начальное содержимое окна: статусы заголовка, три метки кнопок,
+    // панель подсказок. Всё - через очередь заданий Task_Display.
+    display::setFlag(display::Zone::Wifi, true);
+    display::setFlag(display::Zone::Bt, true);
+    display::setFlag(display::Zone::Sd, true);
+    display::setFlag(display::Zone::Mic, true);
+    display::setTime(0, 0, false);
+    display::setBattery(100, true);
+    display::setLabel(0, "BTN1", false);
+    display::setLabel(1, "BTN2", false);
+    display::setLabel(2, "BTN3", false);
+    display::setHint("< prev  * ok  next >");
+
+    // Кнопки корпуса: Task_Buttons на EasyButton
+    if (!buttons::begin()) {
+        DBG("[BTN] ERROR: failed to start buttons subsystem\r\n");
+    }
+
+    // --- Задачи FreeRTOS ---
+    if (xTaskCreate(taskLedBlink, "LedBlink", LED_TASK_STACK, nullptr, 1, nullptr) != pdPASS) {
+        DBG("[RTOS] ERROR: taskLedBlink creation failed\r\n");
+    } else {
+        DBG("[RTOS] taskLedBlink started: IO%d, %d ms toggle\r\n",
+            STATUS_LED_PIN, LED_TASK_PERIOD_MS);
     }
 
     DBG("[SYS] Setup done.\r\n");
 }
 
 void loop() {
-    // Пустой цикл: на этом шаге проверяется только сборка и шина I2C.
-    delay(1000);
+    // Ядро FreeRTOS уже работает (loop() - обычная задача Arduino).
+    // Всю работу выполняют созданные задачи; loop() периодически печатает
+    // диагностику (под DEBUG) и спит.
+#if DEBUG == 1
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(10000));
+        DBG("[RTOS] stack HWM words: display=%u buttons=%u, display dropped jobs=%lu\r\n",
+            (unsigned)display::stackHighWaterMark(),
+            (unsigned)buttons::stackHighWaterMark(),
+            (unsigned long)display::droppedJobs());
+        // Сырые уровни кнопок: GPIO34/36/39 - input-only, внутреннего pull-up нет
+        DBG("[PIN] IO%d=%d IO%d=%d IO%d=%d (1 = отпущена, 0 = нажата)\r\n",
+            BUTTON1, digitalRead(BUTTON1),
+            BUTTON2, digitalRead(BUTTON2),
+            BUTTON3, digitalRead(BUTTON3));
+    }
+#else
+    vTaskDelay(portMAX_DELAY);
+#endif
 }

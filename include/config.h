@@ -1,6 +1,24 @@
 /*
 * Конфигурация TTGO T-Audio
 */
+
+// Отладочный вывод через Serial (i2cScan, события кнопок и т.п.).
+// Можно переопределить из platformio.ini: -DDEBUG=0
+#ifndef DEBUG
+#define DEBUG 1
+#endif
+
+// Единый макрос отладки для всех модулей: при DEBUG == 0 - пустая операция.
+#if DEBUG == 1
+#define DBG(...) Serial.printf(__VA_ARGS__)
+#else
+#define DBG(...) do {} while (0)
+#endif
+
+// Пин индикаторного светодиода: одиночный светодиод на плате подключён
+// параллельно адресной ленте, т.е. к тому же пину LED_PIN (IO22).
+#define STATUS_LED_PIN LED_PIN
+
 // пины I2C от TTGO T-Audio (обычно 19 и 18 или 21 и 22)
 #define PCB_VERSION 16      // Использована версия платы 1.6
 // Внутренняя шина I2C платы v1.6: аудиокодек WM8978 и IMU MPU-9250.
