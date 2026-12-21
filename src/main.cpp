@@ -13,13 +13,15 @@
  *          (0x1A) и IMU MPU-9250 (0x69);
  *        - шина разъёма JP2 (SDA=IO23, SCL=IO5): внешний дисплей SH1106
  *          (0x3C).
- *   4. Тестовая задача мигания светодиодом на IO22 (LED_PIN: одиночный
+ *   4. Мигание индикаторным светодиодом на IO22 (LED_PIN: одиночный
  *      светодиод на плате подключён параллельно адресной ленте) - признак
- *      нормальной работы FreeRTOS.
+ *      нормальной работы FreeRTOS. Мигание выполняется через общесистемную
+ *      задачу-мигалку blink (blink.h/.cpp).
  *   5. Подсистема дисплея (display.h/.cpp): Task_Display - единственный
  *      владелец u8g2, обновление экрана через очередь заданий FreeRTOS.
- *   6. Task_Buttons (buttons.h/.cpp): кнопки BTN1..BTN3 на EasyButton,
- *      инверсия надписей BTN1..BTN3 в информационном окне дисплея.
+ *   6. Task_Buttons (buttons.h/.cpp): кнопки BTN1..BTN3 на EasyButton.
+ *   7. SD-монитор (sd_monitor.h/.cpp): состояние SD-карты и индикация
+ *      в заголовке дисплея (пока - отладочное переключение по BTN3).
  *
  * Библиотеки:
  *   - U8g2            -> дисплей SH1106 128x64 (I2C)        (display.cpp)
@@ -43,6 +45,8 @@
 #include "config.h"
 #include "display.h"
 #include "buttons.h"
+#include "blink.h"
+#include "sd_monitor.h"
 
 // --- Аудиокодек WM8978 (адрес по I2C: 0x1A) ---
 WM8978 dac;
@@ -153,20 +157,13 @@ static bool reportExpected() {
 // задача). Поэтому дополнительные задачи создаются через xTaskCreate() в
 // setup() и не требуют собственного vTaskStartScheduler().
 // ============================================================================
-#define LED_TASK_STACK 2048
-#define LED_TASK_PERIOD_MS 500
+#define LED_BLINK_HALF_MS 500
 
-// Тестовая задача: мигание светодиодом на IO22 (LED_PIN, параллельно ленте).
+// Мигание индикаторным светодиодом на IO22 (LED_PIN, параллельно ленте).
 // Мигание подтверждает, что планировщик FreeRTOS работает.
-static void taskLedBlink(void* param) {
-    (void)param;
-    pinMode(STATUS_LED_PIN, OUTPUT);
-    bool state = false;
-    for (;;) {
-        state = !state;
-        digitalWrite(STATUS_LED_PIN, state ? HIGH : LOW);
-        vTaskDelay(pdMS_TO_TICKS(LED_TASK_PERIOD_MS));
-    }
+static void ledBlinkCb(bool phase, void* ctx) {
+    (void)ctx;
+    digitalWrite(STATUS_LED_PIN, phase ? HIGH : LOW);
 }
 
 void setup() {
@@ -208,30 +205,31 @@ void setup() {
         DBG("[DISP] ERROR: failed to start display subsystem\r\n");
     }
 
-    // Начальное содержимое окна: статусы заголовка, три метки кнопок,
-    // панель подсказок. Всё - через очередь заданий Task_Display.
+    // Начальное содержимое окна: статусы заголовка и панель подсказок.
+    // Всё - через очередь заданий Task_Display. Иконка SD управляется
+    // SD-монитором (см. sd_monitor::begin()).
     display::setFlag(display::Zone::Wifi, true);
     display::setFlag(display::Zone::Bt, true);
-    display::setFlag(display::Zone::Sd, true);
     display::setFlag(display::Zone::Mic, true);
     display::setTime(0, 0, false);
     display::setBattery(100, true);
-    display::setLabel(0, "BTN1", false);
-    display::setLabel(1, "BTN2", false);
-    display::setLabel(2, "BTN3", false);
     display::setHint("< prev  * ok  next >");
+
+    // Общесистемная задача-мигалка: светодиод + мигающие индикаторы дисплея.
+    if (!blink::begin()) {
+        DBG("[BLINK] ERROR: failed to start blink subsystem\r\n");
+    }
+    pinMode(STATUS_LED_PIN, OUTPUT);
+    blink::subscribe(blink::ID_LED, LED_BLINK_HALF_MS, ledBlinkCb);
 
     // Кнопки корпуса: Task_Buttons на EasyButton
     if (!buttons::begin()) {
         DBG("[BTN] ERROR: failed to start buttons subsystem\r\n");
     }
 
-    // --- Задачи FreeRTOS ---
-    if (xTaskCreate(taskLedBlink, "LedBlink", LED_TASK_STACK, nullptr, 1, nullptr) != pdPASS) {
-        DBG("[RTOS] ERROR: taskLedBlink creation failed\r\n");
-    } else {
-        DBG("[RTOS] taskLedBlink started: IO%d, %d ms toggle\r\n",
-            STATUS_LED_PIN, LED_TASK_PERIOD_MS);
+    // SD-монитор: индикация состояния SD-карты (пока - по BTN3).
+    if (!sd_monitor::begin()) {
+        DBG("[SD] ERROR: failed to start SD monitor\r\n");
     }
 
     DBG("[SYS] Setup done.\r\n");
@@ -244,9 +242,10 @@ void loop() {
 #if DEBUG == 1
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(10000));
-        DBG("[RTOS] stack HWM words: display=%u buttons=%u, display dropped jobs=%lu\r\n",
+        DBG("[RTOS] stack HWM words: display=%u buttons=%u blink=%u, display dropped jobs=%lu\r\n",
             (unsigned)display::stackHighWaterMark(),
             (unsigned)buttons::stackHighWaterMark(),
+            (unsigned)blink::stackHighWaterMark(),
             (unsigned long)display::droppedJobs());
         // Сырые уровни кнопок: GPIO34/36/39 - input-only, внутреннего pull-up нет
         DBG("[PIN] IO%d=%d IO%d=%d IO%d=%d (1 = отпущена, 0 = нажата)\r\n",

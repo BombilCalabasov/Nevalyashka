@@ -35,8 +35,8 @@
 #define I2S_DIN 27      // Вход с микрофона
 #define I2S_MCLK 0
 // Кнопки на корпусе 
-#define BUTTON1 34      // Кнопка [<]
-#define BUTTON2 36      // Кнопка [>]
+#define BUTTON1 34      // Кнопка [>]
+#define BUTTON2 36      // Кнопка [<]
 #define BUTTON3 39      // Кнопка [*]
 // Конфигурация SPI для microSD
 #define SPI_CS  13

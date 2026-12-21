@@ -1,11 +1,12 @@
 /*
- * Task_Buttons - обработка кнопок BTN1..BTN3 (EasyButton) и инверсия меток
- * в информационном окне дисплея (через очередь display::setLabel()).
+ * Task_Buttons - обработка кнопок BTN1..BTN3 (EasyButton).
+ *
+ * Одиночное нажатие кнопки передаётся зарегистрированному обработчику
+ * (buttons::setClickHandler).
  */
 
 #include "buttons.h"
 #include "config.h"
-#include "display.h"
 
 #include <EasyButton.h>
 #include <freertos/task.h>
@@ -15,8 +16,6 @@ namespace {
 
 constexpr uint32_t kPollMs = 5;          // период опроса кнопок
 constexpr uint32_t kDebounceMs = 35;     // антидребезг EasyButton
-constexpr uint32_t kHoldMs = 800;        // порог удержания
-constexpr uint32_t kDoubleClickMs = 400; // окно двойного нажатия
 constexpr uint32_t kTaskStack = 3072;    // стек задачи (слова)
 constexpr UBaseType_t kTaskPrio = 2;
 constexpr uint8_t kButtonCount = 3;
@@ -27,8 +26,6 @@ struct Button {
     EasyButton btn;
     uint8_t pin;
     const char* label;
-    bool latched = false;        // постоянная инверсия: удержание / двойное нажатие
-    bool shownInverted = false;  // состояние, уже отправленное на дисплей
 
     Button(uint8_t p, const char* text)
         : btn(p, kDebounceMs), pin(p), label(text) {}
@@ -41,19 +38,12 @@ Button g_buttons[kButtonCount] = {
 };
 
 TaskHandle_t s_task = nullptr;
+ClickHandler s_clickHandler = nullptr;
+void* s_clickCtx = nullptr;
 
 // Периодический опрос одной кнопки; вызов строго из Task_Buttons.
 void pollButton(uint8_t index) {
-    Button& b = g_buttons[index];
-    const bool pressed = b.btn.read();  // внутри read() срабатывают hold/sequence колбэки
-
-    // Надпись инвертирована: на время нажатия (одиночное нажатие) либо
-    // постоянно, пока взведён латч (удержание / двойное нажатие).
-    const bool inverted = b.latched || pressed;
-    if (inverted != b.shownInverted) {
-        b.shownInverted = inverted;
-        display::setLabel(index, b.label, inverted);
-    }
+    g_buttons[index].btn.read();  // внутри read() срабатывают колбэки
 }
 
 void taskButtons(void* param) {
@@ -68,20 +58,19 @@ void taskButtons(void* param) {
 
 }  // namespace
 
+void setClickHandler(ClickHandler handler, void* ctx) {
+    s_clickHandler = handler;
+    s_clickCtx = ctx;
+}
+
 bool begin() {
     for (uint8_t i = 0; i < kButtonCount; i++) {
         Button& b = g_buttons[i];
-        Button* pb = &b;  // захватываем указатель на статический элемент массива
         b.btn.begin();
-        b.btn.onPressedFor(kHoldMs, [pb]() {
-            pb->latched = !pb->latched;
-            DBG("[BTN] %s: hold -> inverted=%d (latched)\r\n",
-                pb->label, pb->latched ? 1 : 0);
-        });
-        b.btn.onSequence(2, kDoubleClickMs, [pb]() {
-            pb->latched = !pb->latched;
-            DBG("[BTN] %s: double click -> inverted=%d\r\n",
-                pb->label, pb->latched ? 1 : 0);
+        b.btn.onPressed([i]() {
+            if (s_clickHandler != nullptr) {
+                s_clickHandler(i, s_clickCtx);
+            }
         });
         DBG("[BTN] %s (IO%u): ready, initial=%s\r\n",
             b.label, (unsigned)b.pin, b.btn.isPressed() ? "pressed" : "released");

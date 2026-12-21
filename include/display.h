@@ -49,6 +49,7 @@ struct State {
     bool wifi = false;
     bool bt = false;
     bool sd = false;
+    bool sdBlink = true;          // фаза мигания SD-иконки (true - видна)
     bool mic = false;
     bool charging = false;        // работа от внешнего источника питания
     uint8_t batteryLevel = 100;   // 0..100 %
@@ -72,6 +73,7 @@ bool begin();
 
 // --- Постановка заданий из любой задачи (неблокирующая, FIFO) ---
 void setFlag(Zone zone, bool on);                    // Wifi/Bt/Sd/Mic
+void setSdBlink(bool on);                            // фаза мигания SD-иконки
 void setBattery(uint8_t level, bool charging);
 void setBatteryBlink(bool on);
 void setTime(uint8_t hours, uint8_t minutes, bool timerMode = false);

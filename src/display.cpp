@@ -15,6 +15,7 @@
 
 #include "display.h"
 #include "config.h"
+#include "icons.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -52,11 +53,10 @@ constexpr uint8_t kInfoBaseY = HEADER_H + 8;              // 24, далее +10
 constexpr uint8_t kHintBaseY = HINT_Y + 6;                // 62
 
 // Глифы open_iconic_all_2x (2x = 16x16 px): код = 64 + индекс иконки
-// в наборе open-iconic (алфавитный порядок). Отдельного значка SD-карты
-// в наборе нет - используется "document" (лист документа).
+// в наборе open-iconic (алфавитный порядок). Значок SD-карты в наборе
+// отсутствует - используется кастомная иконка icons::icon_SD (icons.h).
 constexpr uint16_t GLYPH_WIFI = 0x119;
 constexpr uint16_t GLYPH_BT = 0x05E;
-constexpr uint16_t GLYPH_SD = 0x092;
 constexpr uint16_t GLYPH_MIC = 0x0DC;
 constexpr uint16_t GLYPH_CLOCK = 0x07B;
 constexpr uint16_t GLYPH_BATT_FULL = 0x05B;
@@ -75,6 +75,7 @@ enum class JobType : uint8_t {
     RedrawInfo,
     RedrawHint,
     SetFlag,
+    SetSdBlink,
     SetBattery,
     SetBatteryBlink,
     SetTime,
@@ -188,7 +189,11 @@ void drawZoneContent(Zone zone) {
         if (s_state.bt) drawIcon(16, GLYPH_BT);
         break;
     case Zone::Sd:
-        if (s_state.sd) drawIcon(32, GLYPH_SD);
+        if (s_state.sd && s_state.sdBlink) {
+            // Фон заголовка инверсный (светлый): рисуем тёмные (0) биты
+            // иконки текущим цветом рисования (0).
+            icons::drawXbm(g_u8g2, 32, 0, icons::icon_SD, 16, 16, true);
+        }
         break;
     case Zone::Mic:
         if (s_state.mic) drawIcon(48, GLYPH_MIC);
@@ -398,6 +403,10 @@ void handleJob(const Job& job) {
         redrawZoneNow(zone);
         break;
     }
+    case JobType::SetSdBlink:
+        s_state.sdBlink = job.flag;
+        redrawZoneNow(Zone::Sd);
+        break;
     case JobType::SetBattery:
         s_state.batteryLevel = job.a;
         s_state.charging = job.flag;
@@ -490,6 +499,12 @@ void setFlag(Zone zone, bool on) {
     }
     Job j = makeJob(JobType::SetFlag);
     j.a = static_cast<uint8_t>(zone);
+    j.flag = on;
+    enqueue(j);
+}
+
+void setSdBlink(bool on) {
+    Job j = makeJob(JobType::SetSdBlink);
     j.flag = on;
     enqueue(j);
 }
