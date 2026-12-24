@@ -65,7 +65,8 @@ void onButtonClick(uint8_t index, void* ctx) {
 }  // namespace
 
 bool begin() {
-    buttons::setClickHandler(onButtonClick);
+    // Обработчик кнопок принадлежит главному меню (main_menu); состояние карты
+    // переключается вручную через cycleState() (отладка) или драйвером SD (Этап 2).
     applyState(CardState::Absent);
     return true;
 }

@@ -83,6 +83,8 @@ enum class JobType : uint8_t {
     SetInfoLine,
     SetHint,
     SetLabel,
+    SetContent,
+    RedrawContent,
     PushOverlay,
     PopOverlay,
 };
@@ -114,6 +116,10 @@ Snapshot s_overlays[OVERLAY_MAX];
 uint8_t s_overlayDepth = 0;
 bool s_partialUpdate = true;
 uint32_t s_dropped = 0;
+
+// Собственный рендерер основной зоны (y 16..63); nullptr - стандартная отрисовка
+ContentFn s_content = nullptr;
+void* s_contentCtx = nullptr;
 
 constexpr uint32_t kDisplayTaskStack = 4096;
 constexpr UBaseType_t kDisplayTaskPrio = 2;
@@ -276,6 +282,9 @@ void redrawZoneNow(Zone zone) {
 
 // Полная перерисовка информационного окна (строки + метки)
 void redrawInfoNow() {
+    if (s_content != nullptr) {
+        return;  // основную зону рисует собственный рендерер
+    }
     g_u8g2.setDrawColor(0);
     g_u8g2.drawBox(0, HEADER_H, WIDTH, HINT_Y - HEADER_H);
     g_u8g2.setDrawColor(1);
@@ -293,8 +302,8 @@ void redrawInfoNow() {
 
 // Частичная перерисовка одной метки (фиксированная зона 48/48/32 px)
 void redrawLabelNow(uint8_t index) {
-    if (index >= LABELS) {
-        return;
+    if (index >= LABELS || s_content != nullptr) {
+        return;  // основную зону рисует собственный рендерер
     }
     const Rect r = kLabelZone[index];
     g_u8g2.setDrawColor(0);
@@ -306,6 +315,9 @@ void redrawLabelNow(uint8_t index) {
 
 // Перерисовка панели подсказок (зона y 56..63)
 void redrawHintNow() {
+    if (s_content != nullptr) {
+        return;  // основную зону рисует собственный рендерер
+    }
     g_u8g2.setDrawColor(0);
     g_u8g2.drawBox(0, HINT_Y, WIDTH, HINT_H);
     g_u8g2.setDrawColor(1);
@@ -316,13 +328,27 @@ void redrawHintNow() {
     flushArea(0, HINT_TY, TILES_X, HINT_TH);
 }
 
-// Полная перерисовка всего окна (заголовок + инфо-окно + подсказки)
+// Перерисовка основной зоны (y 16..63): стандартная (строки + метки +
+// подсказки) либо заданная колбэком s_content (например, главное меню).
+void redrawContentNow() {
+    if (s_content == nullptr) {
+        redrawInfoNow();
+        redrawHintNow();
+        return;
+    }
+    g_u8g2.setDrawColor(0);
+    g_u8g2.drawBox(0, HEADER_H, WIDTH, HEIGHT - HEADER_H);
+    g_u8g2.setDrawColor(1);
+    s_content(g_u8g2, s_contentCtx);
+    flushArea(0, INFO_TY, TILES_X, INFO_TH + HINT_TH);
+}
+
+// Полная перерисовка всего окна (заголовок + основная зона)
 void redrawAllNow() {
     g_u8g2.clearBuffer();
     g_u8g2.setDrawColor(1);
     redrawHeaderNow();
-    redrawInfoNow();
-    redrawHintNow();
+    redrawContentNow();
 }
 
 // ============================================================================
@@ -445,6 +471,14 @@ void handleJob(const Job& job) {
             s_state.labelInv[job.a] = job.flag;
             redrawLabelNow(job.a);
         }
+        break;
+    case JobType::SetContent:
+        s_content = job.fn;
+        s_contentCtx = job.ctx;
+        redrawContentNow();
+        break;
+    case JobType::RedrawContent:
+        redrawContentNow();
         break;
     case JobType::PushOverlay:
         pushOverlayNow(job.fn, job.ctx);
@@ -603,6 +637,17 @@ bool pushOverlay(OverlayFn fn, void* ctx) {
 
 bool popOverlay() {
     return enqueue(makeJob(JobType::PopOverlay));
+}
+
+void setContent(ContentFn fn, void* ctx) {
+    Job j = makeJob(JobType::SetContent);
+    j.fn = fn;
+    j.ctx = ctx;
+    enqueue(j);
+}
+
+void redrawContent() {
+    enqueue(makeJob(JobType::RedrawContent));
 }
 
 void setPartialUpdate(bool enabled) {

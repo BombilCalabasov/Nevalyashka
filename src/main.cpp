@@ -47,6 +47,7 @@
 #include "buttons.h"
 #include "blink.h"
 #include "sd_monitor.h"
+#include "main_menu.h"
 
 // --- Аудиокодек WM8978 (адрес по I2C: 0x1A) ---
 WM8978 dac;
@@ -227,9 +228,16 @@ void setup() {
         DBG("[BTN] ERROR: failed to start buttons subsystem\r\n");
     }
 
-    // SD-монитор: индикация состояния SD-карты (пока - по BTN3).
+    // SD-монитор: индикация состояния SD-карты (пока - отладочное переключение
+    // через sd_monitor::cycleState(); обработчик кнопок принадлежит главному меню).
     if (!sd_monitor::begin()) {
         DBG("[SD] ERROR: failed to start SD monitor\r\n");
+    }
+
+    // Главное меню выбора режима работы: рендерер основной зоны дисплея
+    // (иконка + подпись + стрелки) и обработчики кнопок.
+    if (!main_menu::begin()) {
+        DBG("[MENU] ERROR: failed to start main menu\r\n");
     }
 
     DBG("[SYS] Setup done.\r\n");

@@ -2,7 +2,8 @@
  * Task_Buttons - обработка кнопок BTN1..BTN3 (EasyButton).
  *
  * Одиночное нажатие кнопки передаётся зарегистрированному обработчику
- * (buttons::setClickHandler).
+ * (buttons::setClickHandler), удержание (>= buttons::HOLD_MS) - обработчику
+ * buttons::setHoldHandler.
  */
 
 #include "buttons.h"
@@ -40,6 +41,8 @@ Button g_buttons[kButtonCount] = {
 TaskHandle_t s_task = nullptr;
 ClickHandler s_clickHandler = nullptr;
 void* s_clickCtx = nullptr;
+HoldHandler s_holdHandler = nullptr;
+void* s_holdCtx = nullptr;
 
 // Периодический опрос одной кнопки; вызов строго из Task_Buttons.
 void pollButton(uint8_t index) {
@@ -63,6 +66,11 @@ void setClickHandler(ClickHandler handler, void* ctx) {
     s_clickCtx = ctx;
 }
 
+void setHoldHandler(HoldHandler handler, void* ctx) {
+    s_holdHandler = handler;
+    s_holdCtx = ctx;
+}
+
 bool begin() {
     for (uint8_t i = 0; i < kButtonCount; i++) {
         Button& b = g_buttons[i];
@@ -70,6 +78,11 @@ bool begin() {
         b.btn.onPressed([i]() {
             if (s_clickHandler != nullptr) {
                 s_clickHandler(i, s_clickCtx);
+            }
+        });
+        b.btn.onPressedFor(HOLD_MS, [i]() {
+            if (s_holdHandler != nullptr) {
+                s_holdHandler(i, s_holdCtx);
             }
         });
         DBG("[BTN] %s (IO%u): ready, initial=%s\r\n",
