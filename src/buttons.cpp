@@ -1,9 +1,10 @@
 /*
  * Task_Buttons - обработка кнопок BTN1..BTN3 (EasyButton).
  *
- * Одиночное нажатие кнопки передаётся зарегистрированному обработчику
- * (buttons::setClickHandler), удержание (>= buttons::HOLD_MS) - обработчику
- * buttons::setHoldHandler.
+ * События кнопок передаются зарегистрированным обработчикам:
+ *   buttons::setPressHandler - момент нажатия (wasPressed);
+ *   buttons::setClickHandler - одиночное нажатие (отпускание);
+ *   buttons::setHoldHandler  - удержание (>= buttons::HOLD_MS).
  */
 
 #include "buttons.h"
@@ -39,6 +40,8 @@ Button g_buttons[kButtonCount] = {
 };
 
 TaskHandle_t s_task = nullptr;
+PressHandler s_pressHandler = nullptr;
+void* s_pressCtx = nullptr;
 ClickHandler s_clickHandler = nullptr;
 void* s_clickCtx = nullptr;
 HoldHandler s_holdHandler = nullptr;
@@ -54,12 +57,21 @@ void taskButtons(void* param) {
     for (;;) {
         for (uint8_t i = 0; i < kButtonCount; i++) {
             pollButton(i);
+            // Событие нажатия: состояние перешло в "нажато" (после дребезга)
+            if (g_buttons[i].btn.wasPressed() && s_pressHandler != nullptr) {
+                s_pressHandler(i, s_pressCtx);
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(kPollMs));
     }
 }
 
 }  // namespace
+
+void setPressHandler(PressHandler handler, void* ctx) {
+    s_pressHandler = handler;
+    s_pressCtx = ctx;
+}
 
 void setClickHandler(ClickHandler handler, void* ctx) {
     s_clickHandler = handler;

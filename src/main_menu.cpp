@@ -2,8 +2,10 @@
  * Главное меню выбора режима работы (см. main_menu.h, docs/UI_logic.md).
  *
  * Рендер основного окна выполняется в Task_Display через display::setContent():
- * иконка режима 40x40 (icons.h), подпись шрифтом 5x8, стрелки 15x30
- * (u8g2_font_open_iconic_arrow_4x_t: 0x4E - "<", 0x4D - ">").
+ * иконка режима 40x40 (icons.h), подпись шрифтом 5x8, стрелки 16x16
+ * (u8g2_font_open_iconic_all_2x_t: 110 - "<", 111 - ">").
+ * Стрелка [<]/[>] инвертируется на время нажатия кнопки (визуальное
+ * подтверждение), переключение режима - при отпускании.
  *
  * Заглушки режимов рисуются поверх всего экрана через display::pushOverlay()
  * (диалог может перекрывать заголовок и подсказки - docs/display_subsystem.txt).
@@ -47,20 +49,39 @@ enum class Screen : uint8_t {
 uint8_t s_current = 0;
 Screen s_screen = Screen::Menu;
 
+// Инверсия стрелок на время нажатия [<]/[>] (визуальное подтверждение)
+bool s_leftInv = false;
+bool s_rightInv = false;
+
 // Геометрия: иконка 40x40 в зоне y16..55, подпись 5x8 (базовая 62),
-// стрелки 15x30 по краям (базовая 51).
+// стрелки 16x16 по краям (базовая 44, занимают y 28..43).
 constexpr int16_t ICON_W = 40;
 constexpr int16_t ICON_H = 40;
 constexpr int16_t ICON_X = (display::WIDTH - ICON_W) / 2;  // 44
 constexpr int16_t ICON_Y = display::HEADER_H;              // 16
-constexpr int16_t ARROW_BASE_Y = 51;
+constexpr int16_t ARROW_BASE_Y = 44;
 constexpr int16_t ARROW_LEFT_X = 2;
-constexpr int16_t ARROW_RIGHT_X = display::WIDTH - 15 - 2;  // 111
+constexpr int16_t ARROW_RIGHT_X = display::WIDTH - 16 - 2;  // 110
 constexpr int16_t LABEL_BASE_Y = 62;
 
-// Коды глифов open_iconic_arrow_4x (сплошные треугольники)
-constexpr uint16_t GLYPH_ARROW_LEFT = 0x4E;   // <
-constexpr uint16_t GLYPH_ARROW_RIGHT = 0x4D;  // >
+// Коды глифов open_iconic_all_2x (сплошные треугольники 16x16)
+constexpr uint16_t GLYPH_ARROW_LEFT = 110;   // caret-left 0x6E
+constexpr uint16_t GLYPH_ARROW_RIGHT = 111;  // caret-right 0x6F
+
+// Стрелка 16x16: обычный вид (белый глиф) либо инвертированный (белый фон,
+// чёрный глиф) - подтверждение нажатия кнопки [<]/[>]
+void drawArrow(U8G2& g, int16_t x, uint16_t glyph, bool inverted) {
+    if (inverted) {
+        g.setDrawColor(1);
+        g.drawBox(x, ARROW_BASE_Y - 16, 16, 16);
+        g.setDrawColor(0);
+        g.drawGlyph(x, ARROW_BASE_Y, glyph);
+        g.setDrawColor(1);
+    } else {
+        g.setDrawColor(1);
+        g.drawGlyph(x, ARROW_BASE_Y, glyph);
+    }
+}
 
 // Рендерер главного меню (вызывается из Task_Display)
 void renderMenu(U8G2& g, void* ctx) {
@@ -71,10 +92,11 @@ void renderMenu(U8G2& g, void* ctx) {
     // MSB=left (меню-иконки 40x40 используют MSB-first формат)
     icons::drawXbm(g, ICON_X, ICON_Y, mode.bitmap, ICON_W, ICON_H, true, true);
 
-    // Стрелки по краям экрана
-    g.setFont(u8g2_font_open_iconic_arrow_4x_t);
-    g.drawGlyph(ARROW_LEFT_X, ARROW_BASE_Y, GLYPH_ARROW_LEFT);
-    g.drawGlyph(ARROW_RIGHT_X, ARROW_BASE_Y, GLYPH_ARROW_RIGHT);
+    // Стрелки по краям экрана (open_iconic_all_2x, 16x16);
+    // инвертируются на время нажатия [<]/[>]
+    g.setFont(u8g2_font_open_iconic_all_2x_t);
+    drawArrow(g, ARROW_LEFT_X, GLYPH_ARROW_LEFT, s_leftInv);
+    drawArrow(g, ARROW_RIGHT_X, GLYPH_ARROW_RIGHT, s_rightInv);
 
     // Подпись режима по центру (шрифт 5x8)
     g.setFont(u8g2_font_5x8_tf);
@@ -104,6 +126,31 @@ void renderSettingsStub(U8G2& g, void* ctx) {
     g.drawStr(16, 44, "[*-] back");
 }
 
+// Нажатие кнопки (контекст Task_Buttons): инвертировать стрелку [<]/[>]
+// на время удержания кнопки (визуальное подтверждение нажатия)
+void onPress(uint8_t index, void* ctx) {
+    (void)ctx;
+    if (s_screen != Screen::Menu) {
+        return;  // пока открыта заглушка, кнопки меню игнорируются
+    }
+    switch (index) {
+    case BTN_NEXT:
+        if (!s_rightInv) {
+            s_rightInv = true;
+            display::redrawContent();
+        }
+        break;
+    case BTN_PREV:
+        if (!s_leftInv) {
+            s_leftInv = true;
+            display::redrawContent();
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 // Одиночное нажатие (контекст Task_Buttons)
 void onClick(uint8_t index, void* ctx) {
     (void)ctx;
@@ -112,11 +159,13 @@ void onClick(uint8_t index, void* ctx) {
     }
     switch (index) {
     case BTN_NEXT:
+        s_rightInv = false;
         s_current = (s_current + 1) % MODE_COUNT;
         display::redrawContent();
         DBG("[MENU] mode -> %s\r\n", kModes[s_current].name);
         break;
     case BTN_PREV:
+        s_leftInv = false;
         s_current = (s_current + MODE_COUNT - 1) % MODE_COUNT;
         display::redrawContent();
         DBG("[MENU] mode -> %s\r\n", kModes[s_current].name);
@@ -143,9 +192,19 @@ void onHold(uint8_t index, void* ctx) {
         return;
     }
     if (index == BTN_NEXT) {  // долгое [>] - меню общих настроек
+        // Снять инверсию до открытия оверлея (FIFO: redrawContent
+        // выполнится раньше pushOverlay, снимок оверлея - без инверсии)
+        s_leftInv = false;
+        s_rightInv = false;
+        display::redrawContent();
         s_screen = Screen::SettingsStub;
         display::pushOverlay(renderSettingsStub);
         DBG("[MENU] settings stub\r\n");
+    } else if (index == BTN_PREV) {  // долгое [<] - вернуть стрелку в норму
+        if (s_leftInv) {
+            s_leftInv = false;
+            display::redrawContent();
+        }
     }
 }
 
@@ -153,6 +212,7 @@ void onHold(uint8_t index, void* ctx) {
 
 bool begin() {
     display::setContent(renderMenu);
+    buttons::setPressHandler(onPress);
     buttons::setClickHandler(onClick);
     buttons::setHoldHandler(onHold);
     return true;
