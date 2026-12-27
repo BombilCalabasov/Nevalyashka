@@ -22,6 +22,8 @@
  *   6. Task_Buttons (buttons.h/.cpp): кнопки BTN1..BTN3 на EasyButton.
  *   7. SD-монитор (sd_monitor.h/.cpp): состояние SD-карты и индикация
  *      в заголовке дисплея (пока - отладочное переключение по BTN3).
+ *   8. Монитор электропитания (power_monitor.h/.cpp): Task_Power - измерение
+ *      напряжения батареи (IO35, АЦП) и внешнего питания (IO32).
  *
  * Библиотеки:
  *   - U8g2            -> дисплей SH1106 128x64 (I2C)        (display.cpp)
@@ -34,6 +36,8 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <esp_attr.h>
+#include <esp_system.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -47,6 +51,7 @@
 #include "buttons.h"
 #include "blink.h"
 #include "sd_monitor.h"
+#include "power_monitor.h"
 #include "main_menu.h"
 
 // --- Аудиокодек WM8978 (адрес по I2C: 0x1A) ---
@@ -60,6 +65,65 @@ Audio audio;
 
 // --- Акселерометр/гироскоп MPU-9250 (адрес по I2C: 0x68) ---
 MPU9250 imu;
+
+// ============================================================================
+// Диагностика сбросов ESP32 (без аппаратного отладчика - через RTC-память).
+//
+// RTC_DATA_ATTR сохраняет данные при программном сбросе (brownout, panic, WDT)
+// и обнуляется только при полном обесточивании платы (отключение IP5306 /
+// снятие батареи+USB). Это позволяет отличить:
+//   - программный/аппаратный сброс ESP32 (RTC-счётчик жив, причина сохранена);
+//   - полное обесточивание платы (RTC-счётчик обнулён - холодный старт).
+//
+// Причина сброса берётся из esp_reset_reason(); причина и время работы до
+// сброса показываются в окне настроек, чтобы причину можно было увидеть без
+// подключённого Serial (плата от батареи).
+// ============================================================================
+namespace {
+
+// Переживают программный сброс (RTC-память), но не полное обесточивание.
+RTC_DATA_ATTR uint32_t s_bootCount = 0;          // число загрузок с момента включения питания
+RTC_DATA_ATTR int s_lastReason = -1;             // esp_reset_reason() последнего сброса
+RTC_DATA_ATTR uint32_t s_lastUptimeS = 0;        // uptime текущего запуска (обновляется в loop)
+
+// Значения текущего запуска (RAM): фиксируются в setup().
+int s_bootReason = -1;        // причина текущего сброса
+uint32_t s_prevUptimeS = 0;   // время работы до последнего сброса (из RTC-памяти)
+uint32_t s_bootTimeMs = 0;    // millis() на старте (для расчёта uptime)
+
+// Человекочитаемое имя причины сброса.
+const char* resetReasonName(esp_reset_reason_t r) {
+    switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";
+    case ESP_RST_EXT:       return "EXT";
+    case ESP_RST_SW:        return "SW";
+    case ESP_RST_PANIC:     return "PANIC";
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "WDT";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+    }
+}
+
+}  // namespace
+
+// Причина текущего сброса (для окна настроек и отладки).
+const char* lastResetReasonName() {
+    return resetReasonName(static_cast<esp_reset_reason_t>(s_bootReason));
+}
+
+// Время работы (с) до последнего сброса (из RTC-памяти, шаг обновления 10 с).
+uint32_t lastBootUptimeS() {
+    return s_prevUptimeS;
+}
+
+// Секунд работы текущего запуска до текущего момента.
+uint32_t currentUptimeS() {
+    return (millis() - s_bootTimeMs) / 1000;
+}
 
 // ============================================================================
 // Отладка через Serial (до поступления ESP-PROG)
@@ -174,6 +238,26 @@ void setup() {
     DBG("\r\n=== TTGO T-Audio: Stage 1 - FreeRTOS + display + buttons ===\r\n");
     DBG("[SYS] Chip: %s, Rev: %d, Free heap: %lu bytes\r\n",
         ESP.getChipModel(), ESP.getChipRevision(), (unsigned long)ESP.getFreeHeap());
+#endif
+
+    // --- Диагностика сбросов: причина текущего сброса и статистика ---
+    // esp_reset_reason() - причина только что случившегося сброса этого запуска.
+    // Блок вне #if DEBUG: окно настроек показывает причину и при DEBUG=0.
+    const esp_reset_reason_t reason = esp_reset_reason();
+    s_bootReason = (int)reason;
+    s_prevUptimeS = s_lastUptimeS;  // время работы до сброса (обновляется в loop)
+    s_bootTimeMs = millis();
+    s_bootCount++;
+    DBG("[RST] boot #%lu, reason=%s (%d), previous uptime=%lu s\r\n",
+        (unsigned long)s_bootCount, resetReasonName(reason), (int)reason,
+        (unsigned long)s_prevUptimeS);
+    // Сохранить причину текущего сброса в RTC-память: если следующий запуск
+    // будет программным (brownout/panic/WDT), эти данные переживут его и
+    // покажут причину в окне настроек.
+    s_lastReason = (int)reason;
+    s_lastUptimeS = 0;
+
+#if DEBUG == 1
 
     // Шина 0 (внутренняя, SDA=19, SCL=18): WM8978 + MPU-9250
     Wire.begin(I2C_SDA, I2C_SCL);
@@ -234,6 +318,13 @@ void setup() {
         DBG("[SD] ERROR: failed to start SD monitor\r\n");
     }
 
+    // Монитор электропитания: Task_Power (IO35 - АЦП батареи, IO32 - внешнее
+    // питание), период 500 мс, низкий приоритет. Пока только измерение
+    // (шаг №1 укрупнённого плана, docs/SSDP.md).
+    if (!power_monitor::begin()) {
+        DBG("[PWR] ERROR: failed to start power monitor\r\n");
+    }
+
     // Главное меню выбора режима работы: рендерер основной зоны дисплея
     // (иконка + подпись + стрелки) и обработчики кнопок.
     if (!main_menu::begin()) {
@@ -250,10 +341,14 @@ void loop() {
 #if DEBUG == 1
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(10000));
-        DBG("[RTOS] stack HWM words: display=%u buttons=%u blink=%u, display dropped jobs=%lu\r\n",
+        // Время работы до сброса: обновляем RTC-память каждые 10 с, чтобы при
+        // следующем программном сбросе была видна длительность работы.
+        s_lastUptimeS = currentUptimeS();
+        DBG("[RTOS] stack HWM words: display=%u buttons=%u blink=%u power=%u, display dropped jobs=%lu\r\n",
             (unsigned)display::stackHighWaterMark(),
             (unsigned)buttons::stackHighWaterMark(),
             (unsigned)blink::stackHighWaterMark(),
+            (unsigned)power_monitor::stackHighWaterMark(),
             (unsigned long)display::droppedJobs());
         // Сырые уровни кнопок: GPIO34/36/39 - input-only, внутреннего pull-up нет
         DBG("[PIN] IO%d=%d IO%d=%d IO%d=%d (1 = отпущена, 0 = нажата)\r\n",

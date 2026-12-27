@@ -16,6 +16,12 @@
 #include "buttons.h"
 #include "display.h"
 #include "icons.h"
+#include "power_monitor.h"
+
+// Диагностика сбросов (реализована в main.cpp): причина последнего сброса и
+// время работы до него - для вывода в окно настроек.
+extern const char* lastResetReasonName();
+extern uint32_t lastBootUptimeS();
 
 namespace main_menu {
 namespace {
@@ -52,6 +58,35 @@ Screen s_screen = Screen::Menu;
 // Инверсия стрелок на время нажатия [<]/[>] (визуальное подтверждение)
 bool s_leftInv = false;
 bool s_rightInv = false;
+
+// Throttle перерисовки окна настроек (см. onPowerUpdate): минимальный интервал
+// между полными sendBuffer кадра диалога, мс.
+constexpr uint32_t REFRESH_MIN_INTERVAL_MS = 1000;
+uint32_t s_lastRefreshMs = 0;
+
+// Квантование показания напряжения для индикатора: точность до 0.01 В
+// (шаг 10 мВ) с гистерезисом, чтобы последняя цифра не мельтешила при шуме
+// АЦП (задание part II, docs/SSDP.md).
+constexpr uint32_t DISPLAY_STEP_MV = 10;   // шаг отображения 0.01 В
+constexpr uint32_t DISPLAY_HYST_MV = 5;    // гистерезис переключения цифры
+// Показанное значение в сотых долях вольта (0 - не инициализировано)
+uint32_t s_shownHundredths = 0;
+
+// Квантование напряжения с гистерезисом: показанная цифра меняется только
+// при отклонении от середины текущего шага более чем на DISPLAY_HYST_MV.
+uint32_t quantizeForDisplay(uint32_t mv) {
+    if (s_shownHundredths == 0) {
+        s_shownHundredths = (mv + DISPLAY_STEP_MV / 2) / DISPLAY_STEP_MV;
+        return s_shownHundredths;
+    }
+    const int32_t shownMv = (int32_t)s_shownHundredths * (int32_t)DISPLAY_STEP_MV;
+    const int32_t diff = (int32_t)mv - shownMv;
+    const int32_t threshold = (int32_t)(DISPLAY_STEP_MV / 2 + DISPLAY_HYST_MV);
+    if (diff >= threshold || diff <= -threshold) {
+        s_shownHundredths = (mv + DISPLAY_STEP_MV / 2) / DISPLAY_STEP_MV;
+    }
+    return s_shownHundredths;
+}
 
 // Геометрия: иконка 40x40 в зоне y16..55, подпись 5x8 (базовая 62),
 // стрелки 16x16 по краям (базовая 44, занимают y 28..43).
@@ -114,16 +149,59 @@ void renderModeStub(U8G2& g, void* ctx) {
     g.drawStr((display::WIDTH - w) / 2, 36, name);
 }
 
-// Заглушка меню общих настроек
+// Меню общих настроек: вместо заглушки - показания монитора питания,
+// напряжение батареи с IO35 (калибровка АЦП по лабораторному БП,
+// шаг №1 укрупнённого плана в docs/SSDP.md).
+// ВРЕМЕННО: также вывод причины последнего сброса ESP32 и времени работы до
+// него - диагностика сброса при работе от батареи без подключённого Serial.
 void renderSettingsStub(U8G2& g, void* ctx) {
     (void)ctx;
     g.setFont(u8g2_font_6x10_tf);
     const char* title = "Device Settings";
     const int16_t w = g.getStrWidth(title);
     g.drawFrame(8, 8, 112, 48);
-    g.drawStr((display::WIDTH - w) / 2, 24, title);
-    g.setFont(u8g2_font_5x8_tf);
-    g.drawStr(16, 44, "[*-] back");
+    g.drawStr((display::WIDTH - w) / 2, 20, title);
+
+    char line[28];
+    if (power_monitor::valid()) {
+        const uint32_t mv = power_monitor::batteryMv();
+        const uint32_t hundredths = quantizeForDisplay(mv);
+        snprintf(line, sizeof(line), "BAT: %u.%02u V",
+                 (unsigned)(hundredths / 100), (unsigned)(hundredths % 100));
+    } else {
+        snprintf(line, sizeof(line), "BAT: -- mV");
+    }
+    const int16_t lw = g.getStrWidth(line);
+    g.drawStr((display::WIDTH - lw) / 2, 34, line);
+
+    // Причина последнего сброса (из RTC-памяти) и время работы до него
+    snprintf(line, sizeof(line), "RST: %s %lus",
+             lastResetReasonName(), (unsigned long)lastBootUptimeS());
+    const int16_t rw = g.getStrWidth(line);
+    g.drawStr((display::WIDTH - rw) / 2, 48, line);
+}
+
+// Показания монитора питания обновились (контекст Task_Power): если открыто
+// окно настроек, перерисовать его с новым значением.
+//
+// Throttle: перерисовка окна настроек - это полный sendBuffer кадра 1024 байт
+// по программному I2C (тяжёлая по току операция). На высокоомном делителе
+// 100k/100k шум АЦП может превышать мёртвую зону 5 мВ, поэтому без ограничения
+// перерисовка шла бы почти каждые 500 мс, создавая частые пики потребления
+// (гипотеза brownout при работе от батареи). Ограничиваем до ~1 раза в секунду.
+void onPowerUpdate(uint32_t mv, bool usb, void* ctx) {
+    (void)mv;
+    (void)usb;
+    (void)ctx;
+    if (s_screen != Screen::SettingsStub) {
+        return;
+    }
+    const uint32_t now = millis();
+    if (now - s_lastRefreshMs < REFRESH_MIN_INTERVAL_MS) {
+        return;
+    }
+    s_lastRefreshMs = now;
+    display::refreshOverlay();
 }
 
 // Нажатие кнопки (контекст Task_Buttons): инвертировать стрелку [<]/[>]
@@ -197,6 +275,7 @@ void onHold(uint8_t index, void* ctx) {
         s_leftInv = false;
         s_rightInv = false;
         display::redrawContent();
+        s_shownHundredths = 0;  // сброс квантования: показать текущее значение
         s_screen = Screen::SettingsStub;
         display::pushOverlay(renderSettingsStub);
         DBG("[MENU] settings stub\r\n");
@@ -215,6 +294,7 @@ bool begin() {
     buttons::setPressHandler(onPress);
     buttons::setClickHandler(onClick);
     buttons::setHoldHandler(onHold);
+    power_monitor::setUpdateCallback(onPowerUpdate);
     return true;
 }
 

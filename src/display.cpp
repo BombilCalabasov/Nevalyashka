@@ -87,6 +87,7 @@ enum class JobType : uint8_t {
     RedrawContent,
     PushOverlay,
     PopOverlay,
+    RefreshOverlay,
 };
 
 struct Job {
@@ -100,9 +101,12 @@ struct Job {
     void* ctx;                    // контекст оверлея
 };
 
-// Сохранённое окно для стека оверлеев (буфер u8g2 + состояние окна)
+// Сохранённое окно для стека оверлеев (буфер u8g2 + состояние окна).
+// Колбэк и контекст нужны для повторной отрисовки оверлея (refreshOverlay).
 struct Snapshot {
     State state;
+    OverlayFn fn;
+    void* ctx;
     uint8_t buf[WIDTH * HEIGHT / 8];   // 1024 байта: 128x64 / 8
 };
 
@@ -121,7 +125,9 @@ uint32_t s_dropped = 0;
 ContentFn s_content = nullptr;
 void* s_contentCtx = nullptr;
 
-constexpr uint32_t kDisplayTaskStack = 4096;
+// Стек задачи в БАЙТАХ (ESP-IDF StackType_t = uint8_t): u8g2 + SW I2C +
+// колбэки отрисовки (renderMenu / renderSettingsStub со snprintf).
+constexpr uint32_t kDisplayTaskStack = 8192;
 constexpr UBaseType_t kDisplayTaskPrio = 2;
 
 // ============================================================================
@@ -361,6 +367,8 @@ void pushOverlayNow(OverlayFn fn, void* ctx) {
     }
     Snapshot& snap = s_overlays[s_overlayDepth];
     snap.state = s_state;
+    snap.fn = fn;
+    snap.ctx = ctx;
     memcpy(snap.buf, g_u8g2.getBufferPtr(), sizeof(snap.buf));
     s_overlayDepth++;
 
@@ -371,6 +379,22 @@ void pushOverlayNow(OverlayFn fn, void* ctx) {
     }
     g_u8g2.sendBuffer();
     DBG("[DISP] overlay pushed, depth=%u\r\n", (unsigned)s_overlayDepth);
+}
+
+// Повторная отрисовка верхнего оверлея тем же колбэком (снимок окна не
+// трогается): нужен, когда содержимое диалога обновляется извне, например
+// показаниями монитора питания в окне настроек.
+void refreshOverlayNow() {
+    if (s_overlayDepth == 0) {
+        return;
+    }
+    const Snapshot& snap = s_overlays[s_overlayDepth - 1];
+    g_u8g2.clearBuffer();
+    g_u8g2.setDrawColor(1);
+    if (snap.fn != nullptr) {
+        snap.fn(g_u8g2, snap.ctx);
+    }
+    g_u8g2.sendBuffer();
 }
 
 void popOverlayNow() {
@@ -392,8 +416,10 @@ void popOverlayNow() {
 void handleJob(const Job& job) {
     // Пока показан оверлей, обновления базового окна подавляются:
     // буфер и состояние восстановятся из снимка при popOverlay().
+    // Исключение - перерисовка самого оверлея (RefreshOverlay).
     if (s_overlayDepth > 0 && job.type != JobType::PushOverlay &&
-        job.type != JobType::PopOverlay) {
+        job.type != JobType::PopOverlay &&
+        job.type != JobType::RefreshOverlay) {
         return;
     }
 
@@ -486,6 +512,9 @@ void handleJob(const Job& job) {
     case JobType::PopOverlay:
         popOverlayNow();
         break;
+    case JobType::RefreshOverlay:
+        refreshOverlayNow();
+        break;
     default:
         break;
     }
@@ -514,8 +543,8 @@ bool begin() {
     if (s_queue == nullptr) {
         return false;
     }
-    if (xTaskCreate(taskDisplay, "Display", kDisplayTaskStack, nullptr,
-                    kDisplayTaskPrio, &s_task) != pdPASS) {
+    if (xTaskCreatePinnedToCore(taskDisplay, "Display", kDisplayTaskStack, nullptr,
+                                kDisplayTaskPrio, &s_task, CORE_SERVICE) != pdPASS) {
         vQueueDelete(s_queue);
         s_queue = nullptr;
         s_task = nullptr;
@@ -637,6 +666,10 @@ bool pushOverlay(OverlayFn fn, void* ctx) {
 
 bool popOverlay() {
     return enqueue(makeJob(JobType::PopOverlay));
+}
+
+void refreshOverlay() {
+    enqueue(makeJob(JobType::RefreshOverlay));
 }
 
 void setContent(ContentFn fn, void* ctx) {

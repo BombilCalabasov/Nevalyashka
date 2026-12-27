@@ -101,8 +101,8 @@ bool begin() {
             b.label, (unsigned)b.pin, b.btn.isPressed() ? "pressed" : "released");
     }
 
-    if (xTaskCreate(taskButtons, "Buttons", kTaskStack, nullptr,
-                    kTaskPrio, &s_task) != pdPASS) {
+    if (xTaskCreatePinnedToCore(taskButtons, "Buttons", kTaskStack, nullptr,
+                                kTaskPrio, &s_task, CORE_SERVICE) != pdPASS) {
         s_task = nullptr;
         return false;
     }

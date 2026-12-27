@@ -115,7 +115,8 @@ bool begin() {
     if (s_task != nullptr) {
         return true;
     }
-    if (xTaskCreate(taskBlink, "Blink", kTaskStack, nullptr, kTaskPrio, &s_task) != pdPASS) {
+    if (xTaskCreatePinnedToCore(taskBlink, "Blink", kTaskStack, nullptr, kTaskPrio,
+                                &s_task, CORE_SERVICE) != pdPASS) {
         s_task = nullptr;
         DBG("[BLINK] ERROR: task creation failed\r\n");
         return false;

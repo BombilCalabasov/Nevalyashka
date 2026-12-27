@@ -7,12 +7,9 @@ I2C adresses:
 * AK8963 (maghnitometer): 0x0C
 
 Copyrights
-
-[LilyGO/TTGO-TAudio](https://github.com/LilyGO/TTGO-TAudio)
-
-[CelliesProjects/wm8978-esp32](https://github.com/CelliesProjects/wm8978-esp32)
-
-[ESP32-audioI2S](https://github.com/schreibfaul1/ESP32-audioI2S)
+* [LilyGO/TTGO-TAudio](https://github.com/LilyGO/TTGO-TAudio)
+* [CelliesProjects/wm8978-esp32](https://github.com/CelliesProjects/wm8978-esp32)
+* [ESP32-audioI2S](https://github.com/schreibfaul1/ESP32-audioI2S)
 
 Логика работы:
 ```mermaid 
